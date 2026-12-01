@@ -5,8 +5,8 @@ import pandas as pd
 import openpyxl
 from openpyxl.utils.dataframe import dataframe_to_rows
 import datetime
-import mappings
-from validation_utils import extract_mandatory_fields, is_blank
+from backend import mappings
+from backend.validation_utils import extract_mandatory_fields, is_blank
 from openpyxl.styles import PatternFill
 
 # Fill used to flag any row that has a blank mandatory field, so it's
@@ -14,6 +14,41 @@ from openpyxl.styles import PatternFill
 # attention before the file is loaded into S/4.
 MISSING_MANDATORY_FILL = PatternFill(
     start_color="FFFF0000", end_color="FFFF0000", fill_type="solid"
+)
+
+# Assets whose ODep.Start is on/after this date are new in the current
+# fiscal year. They are kept out of the main load file: those in
+# NEW_FY_COMPANY_CODES go to a separate workbook (built from the
+# new-FY template, which adds the Transactions sheet), and all others
+# are dropped from both files for now.
+NEW_FY_ODEP_FROM = datetime.date(2026, 6, 1)
+NEW_FY_COMPANY_CODES = {"1000", "1001", "1200"}
+
+# Currency for the Transactions sheet, keyed by S/4 company code.
+CURRENCY_BY_COMPANY_CODE = {"1000": "USD", "1001": "USD", "1200": "CAD"}
+
+MAIN_SHEETS_TO_FILL = {
+    'Master Details': 'S_KEY',
+    'Allocations': 'S_ALLOCATIONS',
+    'Origin': 'S_ORIGIN',
+    'Depreciation Areas': 'S_DEPR',
+    'Cumulative Values': 'S_CUM_VAL',
+    'Posted Values': 'S_POST_VAL',
+    'Posting Information': 'S_POSTINGINFORMATION',
+    'Time-Dependent Data': 'S_TIMEDEPENDENTDATA',
+    'Acct. Assignmt. for Investment': 'S_INVESTACCTASSIGNMN'
+}
+
+NEW_FY_SHEETS_TO_FILL = {
+    **MAIN_SHEETS_TO_FILL,
+    'Transactions (Transf. Dur. FY)': 'S_TRANSACTIONS',
+}
+
+# Cumulative Values columns written as 0 for new-FY assets (only the
+# key fields + AFABE/GJAHR carry real values, matching the sample file).
+NEW_FY_ZERO_CUM_FIELDS = (
+    'KANSW', 'KAUFW', 'KINVZ', 'KNAFA', 'KSAFA',
+    'KAAFA', 'KMAFA', 'KZINW', 'KAUFN', 'KANZA',
 )
 
 
@@ -158,7 +193,8 @@ def process_asset_registry(
     registry_file,
     template_path="templates/assets_load_template.xlsx",
     custom_mappings=None,
-    sheet_names=None
+    sheet_names=None,
+    new_fy_template_path="templates/assets_new_fy_template.xlsx",
 ) -> io.BytesIO:
     """
     Processes the ECC asset registry spreadsheet(s), filters active records,
@@ -175,8 +211,15 @@ def process_asset_registry(
     failed, gets its entire row filled solid red in every sheet it
     appears on.
 
-    :return: (io.BytesIO, list) – the generated workbook and a list of
-        validation errors.
+    Assets with ODep.Start on/after NEW_FY_ODEP_FROM are kept out of the
+    main workbook: those in NEW_FY_COMPANY_CODES are written to a second
+    workbook built from `new_fy_template_path` (attached to the returned
+    buffer as `out_buf.new_fy`), the rest are dropped.
+
+    :return: (io.BytesIO, list) – the generated main workbook and a list of
+        validation errors (each tagged with its 'workbook'). The buffer
+        carries `.new_fy = {'buffer', 'rows', 'dropped'}`; 'buffer' is None
+        when no asset qualified for the new-FY workbook.
     """
     if custom_mappings is None:
         custom_mappings = {}
@@ -217,21 +260,13 @@ def process_asset_registry(
 
     df_active = df_raw[df_raw.apply(is_active, axis=1)].copy()
 
-    wb = openpyxl.load_workbook(template_path)
-
-    sheets_to_fill = {
-        'Master Details': 'S_KEY',
-        'Allocations': 'S_ALLOCATIONS',
-        'Origin': 'S_ORIGIN',
-        'Depreciation Areas': 'S_DEPR',
-        'Cumulative Values': 'S_CUM_VAL',
-        'Posted Values': 'S_POST_VAL',
-        'Posting Information': 'S_POSTINGINFORMATION',
-        'Time-Dependent Data': 'S_TIMEDEPENDENTDATA',
-        'Acct. Assignmt. for Investment': 'S_INVESTACCTASSIGNMN'
-    }
+    # Rows with no company code (blank / grand-total rows at the bottom
+    # of a registry tab) aren't assets, so they're removed entirely.
+    df_active = df_active[df_active['CoCd'].apply(clean_string) != ""]
 
     processed_records = []
+    new_fy_records = []
+    dropped_records = []
     validation_errors = []
 
     for idx, row in df_active.iterrows():
@@ -247,8 +282,11 @@ def process_asset_registry(
         s4_plant = pl_mapped['s4_plant']
         s4_location = pl_mapped['s4_location']
 
-        ecc_cc = row.get('Cost Ctr')
-        s4_cost_center = map_cost_center(ecc_cc, ecc_plant, ecc_location)
+        # S/4 cost center is taken as-is from the registry's own
+        # 'S4 cost center' column (col P, header has a trailing space).
+        s4_cost_center = clean_string(
+            row.get('S4 cost center ', row.get('S4 cost center'))
+        )
         cost_center_missing = is_blank(s4_cost_center)
 
         source_row = idx + 2
@@ -265,10 +303,26 @@ def process_asset_registry(
             's4_cost_center': s4_cost_center,
             'cost_center_missing': cost_center_missing,
         }
-        processed_records.append(record)
+
+        odep_start = clean_date(row.get('ODep.Start'))
+        is_new_fy = (
+            isinstance(odep_start, datetime.date)
+            and odep_start >= NEW_FY_ODEP_FROM
+        )
+
+        if not is_new_fy:
+            workbook = 'main'
+            processed_records.append(record)
+        elif clean_string(s4_cocd) in NEW_FY_COMPANY_CODES:
+            workbook = 'new_fy'
+            new_fy_records.append(record)
+        else:
+            dropped_records.append(record)
+            continue
 
         if cost_center_missing:
             validation_errors.append({
+                'workbook': workbook,
                 'sheet': 'Time-Dependent Data',
                 'field': 'KOSTL',
                 'field_label': 'Cost Center',
@@ -278,6 +332,41 @@ def process_asset_registry(
                 'subnumber': s4_subnumber,
                 'company_code': s4_cocd,
             })
+
+    wb = openpyxl.load_workbook(template_path)
+    validation_errors += _fill_workbook(wb, processed_records, MAIN_SHEETS_TO_FILL, new_fy=False)
+    out_buf = io.BytesIO()
+    wb.save(out_buf)
+    out_buf.seek(0)
+
+    new_fy_buf = None
+    if new_fy_records:
+        new_fy_wb = openpyxl.load_workbook(new_fy_template_path)
+        validation_errors += _fill_workbook(new_fy_wb, new_fy_records, NEW_FY_SHEETS_TO_FILL, new_fy=True)
+        new_fy_buf = io.BytesIO()
+        new_fy_wb.save(new_fy_buf)
+        new_fy_buf.seek(0)
+
+    out_buf.new_fy = {
+        'buffer': new_fy_buf,
+        'rows': len(new_fy_records),
+        'dropped': len(dropped_records),
+    }
+    return out_buf, validation_errors
+
+
+def _fill_workbook(wb, records, sheets_to_fill, new_fy):
+    """
+    Writes `records` into every sheet of `sheets_to_fill` starting at Row 9
+    and returns the mandatory-field validation errors found.
+
+    The same field mapping is used for the main and the new-FY workbook;
+    when `new_fy` is True the new-FY overrides are applied on top
+    (AFASL=ZL00, ORIG_ACQ_YR, zeroed Cumulative Values, blank investment
+    order) and the Transactions (Transf. Dur. FY) sheet is filled.
+    """
+    workbook = 'new_fy' if new_fy else 'main'
+    validation_errors = []
 
     for sheet_name, tech_id in sheets_to_fill.items():
         if sheet_name not in wb.sheetnames:
@@ -294,17 +383,13 @@ def process_asset_registry(
         current_row = 9
         rows_with_missing_mandatory = set()
 
-        for rec in processed_records:
+        for rec in records:
             row_data = rec['ecc_row']
 
             mapped_values = {}
             mapped_values['BUKRS'] = rec['s4_cocd']
-
-            if sheet_name in ['Master Details', 'Allocations', 'Origin', 'Depreciation Areas',
-                             'Cumulative Values', 'Posted Values', 'Posting Information',
-                             'Time-Dependent Data', 'Acct. Assignmt. for Investment']:
-                mapped_values['ANLN1'] = rec['s4_asset']
-                mapped_values['ANLN2'] = rec['s4_subnumber']
+            mapped_values['ANLN1'] = rec['s4_asset']
+            mapped_values['ANLN2'] = rec['s4_subnumber']
 
             if sheet_name == 'Master Details':
                 mapped_values['ANLKL'] = clean_string(row_data.get('S4 asset class '))
@@ -320,10 +405,12 @@ def process_asset_registry(
 
             elif sheet_name == 'Origin':
                 mapped_values['ORIG_VALUE'] = clean_float(row_data.get('Acquisition Value'))
+                if new_fy:
+                    mapped_values['ORIG_ACQ_YR'] = clean_int(row_data.get('Year'), default=None)
 
             elif sheet_name == 'Depreciation Areas':
                 mapped_values['AFABE'] = "01"
-                mapped_values['AFASL'] = "LINS"
+                mapped_values['AFASL'] = clean_string(row_data.get('DepKy'))
                 mapped_values['NDJAR'] = clean_int(row_data.get('Use'), default=None)
                 mapped_values['NDPER'] = clean_int(row_data.get('Per'), default=None)
                 mapped_values['NDABJ'] = clean_int(row_data.get('EUL'), default=None)
@@ -333,11 +420,15 @@ def process_asset_registry(
             elif sheet_name == 'Cumulative Values':
                 mapped_values['AFABE'] = "01"
                 mapped_values['GJAHR'] = clean_int(row_data.get('Year'))
-                mapped_values['KANSW'] = clean_float(row_data.get('Acquisition Value'))
-                mapped_values['KNAFA'] = clean_float(row_data.get('Prior_Year_Accum_Dep'))
-                mapped_values['KAAFA'] = clean_float(row_data.get('Pstd.unpl.dep.'))
-                mapped_values['KMAFA'] = clean_float(row_data.get('Transf.Acq.Value'))
-                mapped_values['KAUFN'] = clean_float(row_data.get('Transf.Accu.Dep'))
+                if new_fy:
+                    for field in NEW_FY_ZERO_CUM_FIELDS:
+                        mapped_values[field] = 0
+                else:
+                    mapped_values['KANSW'] = clean_float(row_data.get('Acquisition Value'))
+                    mapped_values['KNAFA'] = clean_float(row_data.get('Prior_Year_Accum_Dep'))
+                    mapped_values['KAAFA'] = clean_float(row_data.get('Pstd.unpl.dep.'))
+                    mapped_values['KMAFA'] = clean_float(row_data.get('Transf.Acq.Value'))
+                    mapped_values['KAUFN'] = clean_float(row_data.get('Transf.Accu.Dep'))
 
             elif sheet_name == 'Posted Values':
                 mapped_values['AFABE'] = "01"
@@ -359,7 +450,21 @@ def process_asset_registry(
                 mapped_values['STORT'] = rec['s4_location']
 
             elif sheet_name == 'Acct. Assignmt. for Investment':
-                mapped_values['INVEST_ORD'] = clean_string(row_data.get('Inv. order'))
+                if not new_fy:
+                    mapped_values['INVEST_ORD'] = clean_string(row_data.get('Inv. order'))
+
+            elif sheet_name == 'Transactions (Transf. Dur. FY)':
+                cap_date = clean_date(row_data.get('Cap.date'))
+                mapped_values['AFABE'] = "01"
+                mapped_values['ASSETTRTYP'] = "336"
+                mapped_values['GJAHR'] = clean_int(row_data.get('Year'))
+                mapped_values['CURRENT_NO'] = 1
+                mapped_values['VALUEDATE'] = (
+                    cap_date.strftime('%d.%m.%Y')
+                    if isinstance(cap_date, datetime.date) else cap_date
+                )
+                mapped_values['AMOUNT'] = clean_float(row_data.get('Acquisition Value'))
+                mapped_values['CURRENCY'] = CURRENCY_BY_COMPANY_CODE.get(clean_string(rec['s4_cocd']), "")
 
             row_has_missing = rec['cost_center_missing']
 
@@ -367,6 +472,7 @@ def process_asset_registry(
                 if is_blank(mapped_values.get(field_tech)):
                     row_has_missing = True
                     validation_errors.append({
+                        'workbook': workbook,
                         'sheet': sheet_name,
                         'field': field_tech,
                         'field_label': field_label,
@@ -392,7 +498,4 @@ def process_asset_registry(
             for c_idx in range(1, last_col + 1):
                 ws.cell(row=flagged_row, column=c_idx).fill = MISSING_MANDATORY_FILL
 
-    out_buf = io.BytesIO()
-    wb.save(out_buf)
-    out_buf.seek(0)
-    return out_buf, validation_errors
+    return validation_errors

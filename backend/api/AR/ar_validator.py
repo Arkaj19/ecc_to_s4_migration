@@ -41,7 +41,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional
 import pandas as pd
 import openpyxl
 
-import mappings
+from backend import mappings
 
 
 # ============================================================

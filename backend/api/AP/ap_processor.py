@@ -3,10 +3,12 @@ import datetime
 
 import pandas as pd
 import openpyxl
+from openpyxl.styles import PatternFill
 
-import mappings
-from validation_utils import extract_mandatory_fields, is_blank
-from reference_mappings import load_but_mapping, map_business_partner
+from backend import mappings
+from backend.config import BUT_REFERENCE_PATH
+from backend.validation_utils import extract_mandatory_fields, is_blank
+from backend.reference_mappings import load_but_mapping, map_business_partner
 
 
 # ============================================================
@@ -205,6 +207,41 @@ def get_s4_payment_terms(ecc_payment_term):
 
 
 # ============================================================
+# Payment Method Mapping
+# ECC -> S/4, keyed by S/4 company code
+# Unmapped methods / company codes keep the ECC value.
+# ============================================================
+
+PAYMENT_METHOD_MAPPING = {
+    "1000": {
+        "A": "T",
+        "C": "C",
+        "E": "U",
+        "I": "I",
+        "M": "Z",
+        "W": "W",
+        "X": "X",
+    },
+    "1200": {
+        "C": "I",
+        "T": "A",
+    },
+}
+
+
+def get_s4_payment_method(s4_company_code, ecc_payment_method):
+    """
+    Look up S/4 Payment Method from ECC Payment Method for the
+    given S/4 company code.
+    """
+    payment_method = clean_string(ecc_payment_method).upper()
+
+    return PAYMENT_METHOD_MAPPING.get(
+        clean_string(s4_company_code), {}
+    ).get(payment_method, payment_method)
+
+
+# ============================================================
 # Company Code Mapping
 # ECC -> S/4
 # ============================================================
@@ -255,6 +292,126 @@ def get_s4_tax_code(ecc_company_code, s4_company_code):
         return "I0"
 
     return ""
+
+
+# ============================================================
+# Company Code <-> Currency sanity check
+#
+# S/4 company code 1200 (Canada) should only ever carry CAD, and 1000
+# (US) should only ever carry USD. A row with the "wrong" currency for
+# its company code most likely points at a mis-tagged registry entry,
+# so these combinations are flagged for the user to review rather than
+# silently migrated. Mirrors the equivalent check in ar_processor.py.
+# ============================================================
+
+INVALID_CURRENCY_FOR_COMPANY_CODE = {
+    "1200": "USD",
+    "1000": "CAD",
+}
+
+# Company code currency (HWAER) is fixed by the S/4 company code, not
+# copied from the document currency — a CAD document under 1000 still
+# carries USD as its company code currency. Amounts are not converted.
+COMPANY_CODE_CURRENCY = {
+    "1000": "USD",
+    "1001": "USD",
+    "1200": "CAD",
+}
+
+
+def get_company_code_currency(s4_company_code, document_currency):
+    """HWAER for an S/4 company code; falls back to the document currency
+    for any company code not listed in COMPANY_CODE_CURRENCY."""
+    return COMPANY_CODE_CURRENCY.get(
+        clean_string(s4_company_code), clean_string(document_currency)
+    )
+
+CURRENCY_MISMATCH_HIGHLIGHT_FILL = PatternFill(
+    start_color="FFC7CE",
+    end_color="FFC7CE",
+    fill_type="solid",
+)
+
+
+def is_currency_mismatch(s4_company_code, currency):
+    s4_company_code = clean_string(s4_company_code)
+    currency = clean_string(currency).upper()
+    return INVALID_CURRENCY_FOR_COMPANY_CODE.get(s4_company_code) == currency
+
+
+class CurrencyReviewRequiredError(Exception):
+    """
+    Raised when the AP registry contains company-code / currency
+    combinations that need an explicit user decision (keep or delete)
+    before the file can be migrated. Callers should surface
+    `review_payload` to the user and re-invoke `process_ap_registry`
+    with the chosen `currency_action` ("KEEP" or "DELETE") once the
+    user has decided.
+    """
+
+    def __init__(self, review_payload):
+        self.review_payload = review_payload
+        super().__init__(
+            "Company code / currency mismatches require user review "
+            "before the AP registry can be processed."
+        )
+
+
+def find_currency_mismatches(df):
+    """
+    Scans the raw registry dataframe for rows whose S/4 company code
+    does not match an allowed currency (1200 -> CAD only, 1000 -> USD
+    only) and returns a list of mismatch details, one per offending row.
+    """
+    mismatches = []
+
+    for idx, source_row in df.iterrows():
+        ecc_company_code = clean_string(source_row.get("Company Code"))
+        s4_company_code = get_s4_company_code(ecc_company_code)
+        currency = clean_string(source_row.get("Currency")).upper()
+
+        if is_currency_mismatch(s4_company_code, currency):
+            mismatches.append({
+                # +2 accounts for the 1-based Excel row and the header row
+                "row": int(idx) + 2,
+                "company_code": ecc_company_code,
+                "s4_company_code": s4_company_code,
+                "currency": currency,
+                "supplier": clean_string(source_row.get("Supplier")),
+                "reference": clean_string(source_row.get("Reference")),
+                "document_number": clean_string(
+                    source_row.get("Document Number")
+                ),
+                "amount": clean_float(source_row.get("Amount")),
+            })
+
+    return mismatches
+
+
+def build_currency_mismatch_dump(df, mismatch_row_indices):
+    """
+    Builds a standalone workbook containing only the raw registry rows
+    that were flagged for a company code / currency mismatch and then
+    deleted, so the user has a record of what was removed.
+    """
+    dump_df = df.loc[sorted(mismatch_row_indices)]
+
+    dump_wb = openpyxl.Workbook()
+    dump_ws = dump_wb.active
+    dump_ws.title = "Deleted - Currency Mismatch"
+
+    dump_ws.append(list(dump_df.columns))
+    for _, row in dump_df.iterrows():
+        dump_ws.append([
+            clean_string(value) if isinstance(value, float) and pd.isna(value)
+            else value
+            for value in row.tolist()
+        ])
+
+    dump_buffer = io.BytesIO()
+    dump_wb.save(dump_buffer)
+    dump_buffer.seek(0)
+    return dump_buffer
 
 
 # ============================================================
@@ -510,7 +667,8 @@ def read_ap_registry(registry_file):
 def process_ap_registry(
     registry_file,
     template_path="templates/AP Data Load Sheet - SIT2.xlsx",
-    but_path="reference_data/but0id_qs4_500.xlsx"
+    but_path=BUT_REFERENCE_PATH,
+    currency_action=None
 ) -> io.BytesIO:
     """
     Processes the AP Registry Excel file and populates:
@@ -550,7 +708,7 @@ def process_ap_registry(
     DTWS2       <- Instruction 2
     DTWS3       <- Instruction 3
     DTWS4       <- Instruction 4
-    XREF1       <- Reference Key 1
+    XREF1       <- Document Number (all document types)
 
     All other Vendor Open Items fields remain blank.
 
@@ -612,6 +770,29 @@ def process_ap_registry(
         ].copy()
 
     # ---------------------------------------------------------
+    # 2b. Company code / currency sanity check
+    # ---------------------------------------------------------
+
+    currency_mismatches = find_currency_mismatches(df_raw)
+    mismatch_row_indices = {
+        mismatch["row"] - 2 for mismatch in currency_mismatches
+    }
+
+    if currency_mismatches and currency_action is None:
+        raise CurrencyReviewRequiredError({
+            "status": "review_required",
+            "action": None,
+            "mismatch_count": len(currency_mismatches),
+            "mismatches": currency_mismatches,
+        })
+
+    if currency_action not in (None, "KEEP", "DELETE"):
+        raise ValueError(
+            f"Unrecognized currency_action: {currency_action!r}. "
+            "Expected 'KEEP' or 'DELETE'."
+        )
+
+    # ---------------------------------------------------------
     # 3. Load AP Data Load template
     # ---------------------------------------------------------
 
@@ -622,7 +803,7 @@ def process_ap_registry(
     # Supplier -> Business Partner, via the BUT reference sheet, scoped
     # to the 'DAPVEN' (vendor) Identification Type. Built once and reused
     # for both Vendor Open Items and Withholding Tax Items below — see
-    # reference_mappings.load_but_mapping() for why the id_type scoping
+    # backend.reference_mappings.load_but_mapping() for why the id_type scoping
     # matters.
     vendor_but_mapping = load_but_mapping(
         but_path,
@@ -713,6 +894,10 @@ def process_ap_registry(
         # ECC Company Code -> S/4 Company Code
         # -----------------------------------------------------
 
+        if currency_action == "DELETE" and idx in mismatch_row_indices:
+            continue
+
+
         ecc_company_code = clean_string(
             row_data.get("Company Code")
         )
@@ -750,20 +935,13 @@ def process_ap_registry(
 
         # -----------------------------------------------------
         # Reference Key 1 logic
+        #
+        # Always the ECC Document Number, for every document type.
         # -----------------------------------------------------
 
-        document_type = clean_string(
-            row_data.get("Document Type")
-        ).upper()
-
-        if document_type in ("KR", "RE"):
-            xref1_value = clean_string(
-                row_data.get("Document Number")
-            )
-        else:
-            xref1_value = clean_string(
-                row_data.get("Reference Key 1")
-            )
+        xref1_value = clean_string(
+            row_data.get("Document Number")
+        )
 
         # -----------------------------------------------------
         # Debit/Credit Indicator sign logic (SHKZG)
@@ -843,7 +1021,9 @@ def process_ap_registry(
             # S -> positive, H -> negative
             "WRBTR": s4_amount,
 
-            "HWAER": clean_string(
+            # Company Code Currency - from the S/4 company code
+            "HWAER": get_company_code_currency(
+                s4_company_code,
                 row_data.get("Currency")
             ),
 
@@ -872,7 +1052,8 @@ def process_ap_registry(
             ),
 
             # Payment Method
-            "ZLSCH": clean_string(
+            "ZLSCH": get_s4_payment_method(
+                s4_company_code,
                 row_data.get("Payment Method")
             ),
 
@@ -977,6 +1158,17 @@ def process_ap_registry(
                     value=value
                 )
 
+        # ---------------------------------------------------------
+        # Highlight rows kept despite a company code / currency
+        # mismatch so they're easy to spot for manual review.
+        # ---------------------------------------------------------
+
+        if currency_action == "KEEP" and idx in mismatch_row_indices:
+            for col in range(1, ws_vendor.max_column + 1):
+                ws_vendor.cell(row=current_row, column=col).fill = (
+                    CURRENCY_MISMATCH_HIGHLIGHT_FILL
+                )
+
         current_row += 1
 
     # =========================================================
@@ -1009,6 +1201,9 @@ def process_ap_registry(
     current_row = 9
 
     for idx, row_data in df_raw.iterrows():
+
+        if currency_action == "DELETE" and idx in mismatch_row_indices:
+            continue
 
         # -----------------------------------------------------
         # ECC Company Code -> S/4 Company Code
@@ -1098,6 +1293,13 @@ def process_ap_registry(
                     value=value
                 )
 
+        if currency_action == "KEEP" and idx in mismatch_row_indices:
+            for col in range(1, ws_withholding.max_column + 1):
+                ws_withholding.cell(row=current_row, column=col).fill = (
+                    CURRENCY_MISMATCH_HIGHLIGHT_FILL
+                )
+
+
         current_row += 1
 
     # =========================================================
@@ -1106,10 +1308,28 @@ def process_ap_registry(
 
     out_buf = io.BytesIO()
 
-    wb.save(
+    wb.save(    
         out_buf
     )
 
     out_buf.seek(0)
+
+    if currency_mismatches:
+        dump_rows = len(mismatch_row_indices) if currency_action == "DELETE" else 0
+        currency_review = {
+            "status": "kept" if currency_action == "KEEP" else "deleted",
+            "action": currency_action,
+            "mismatch_count": len(currency_mismatches),
+            "dump_rows": dump_rows,
+            "retained_rows": len(df_raw) - dump_rows,
+            "mismatches": currency_mismatches,
+        }
+
+        if currency_action == "DELETE":
+            currency_review["dump_buffer"] = build_currency_mismatch_dump(
+                df_raw, mismatch_row_indices
+            )
+
+        out_buf.currency_review = currency_review
 
     return out_buf, validation_errors

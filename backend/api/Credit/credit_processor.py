@@ -2,9 +2,9 @@ import io
 import pandas as pd
 import openpyxl
 import datetime
-from validation_utils import extract_mandatory_fields, is_blank
-from reference_mappings import load_but_mapping, map_business_partner
-
+from backend.validation_utils import extract_mandatory_fields, is_blank
+from backend.reference_mappings import load_but_mapping, map_business_partner
+from backend.config import BUT_REFERENCE_PATH
 
 def clean_string(val):
     """
@@ -78,7 +78,8 @@ def validate_credit_registry(df):
 def process_credit_registry(
     registry_file,
     template_path="templates/credit_load_template.xlsx",
-    but_path="reference_data/but0id_qs4_500.xlsx"
+    # but_path="reference_data/but0id_qs4_500.xlsx"
+    but_path=BUT_REFERENCE_PATH
 ) -> io.BytesIO:
     """
     Processes the Credit Registry spreadsheet and populates:
@@ -122,7 +123,7 @@ def process_credit_registry(
 
     # Customer Number -> Business Partner, via the BUT reference sheet,
     # scoped to the 'DAP' (customer) Identification Type — see
-    # reference_mappings.load_but_mapping() for why the id_type scoping
+    # backend.reference_mappings.load_but_mapping() for why the id_type scoping
     # matters (the same Identification Number can resolve to a different
     # Business Partner under 'DAPVEN').
     customer_but_mapping = load_but_mapping(

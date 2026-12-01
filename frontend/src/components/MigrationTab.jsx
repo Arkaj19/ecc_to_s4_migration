@@ -18,6 +18,7 @@ import {
   processApFile,
   processArFile,
   downloadArCurrencyDump,
+  downloadAssetNewFy,
   validateAssetFile,
   validateCreditFile,
   validateApFile,
@@ -30,10 +31,16 @@ import { previewExcelFile } from '../utils/excelPreview';
 // from 'coming-soon' to 'active' in ProcessSelector's PROCESS_OPTIONS.
 const PROCESS_HANDLERS = {
   ASSETS: processAssetFile,
-  CREDIT: processApFile,  // NOTE: 'CREDIT' uses processApFile? check original; kept as is.
+  CREDIT: processCreditFile,  // NOTE: 'CREDIT' uses processApFile? check original; kept as is.
   AP: processApFile,
   AR: processArFile,
 };
+
+const CURRENCY_ACTION_HANDLERS = {
+  AP: processApFile,
+  AR: processArFile,
+};
+
 
 // A process type missing from this map means "validation not implemented
 // for it yet" and must be handled as "don't claim anything" wherever this
@@ -241,10 +248,14 @@ function MigrationTab({ isConnected, connectionChecked }) {
           : `${result.currencyReview.mismatchCount} row(s) highlighted red`})`
       : '';
 
+    const newFyDetails = result.newFyRows || result.droppedRows
+      ? ` (${result.newFyRows} row(s) moved to the new-FY file, ${result.droppedRows} row(s) dropped)`
+      : '';
+
     setStatus({
       type: 'success',
       message: 'Processing complete',
-      details: `Generated ${PROCESS_OPTIONS[selectedProcess].label.toLowerCase()} load sheet with ${previewData?.totalRows || 0} rows${currencyDetails}`,
+      details: `Generated ${PROCESS_OPTIONS[selectedProcess].label.toLowerCase()} load sheet with ${previewData?.totalRows || 0} rows${currencyDetails}${newFyDetails}`,
     });
 
     const validateFn = VALIDATE_HANDLERS[selectedProcess];
@@ -270,21 +281,38 @@ function MigrationTab({ isConnected, connectionChecked }) {
   // AR-only: user picked KEEP or DELETE on the CurrencyReviewCard.
   // Re-submits the same file with currency_action so the backend returns
   // the actual generated workbook this time.
-  const handleCurrencyAction = async (action) => {
-    setCurrencyActionSubmitting(true);
-    setProcessError(false);
-    setStatus({ type: 'info', message: `Applying ${action}...` });
+  // const handleCurrencyAction = async (action) => {
+  //   setCurrencyActionSubmitting(true);
+  //   setProcessError(false);
+  //   setStatus({ type: 'info', message: `Applying ${action}...` });
 
-    try {
-      const result = await processArFile(file, action);
-      await handleProcessResult(result);
-    } catch (error) {
-      setProcessError(true);
-      setStatus({ type: 'error', message: 'Processing failed', details: error.message });
-    } finally {
-      setCurrencyActionSubmitting(false);
-    }
-  };
+  //   try {
+  //     const result = await processArFile(file, action);
+  //     await handleProcessResult(result);
+  //   } catch (error) {
+  //     setProcessError(true);
+  //     setStatus({ type: 'error', message: 'Processing failed', details: error.message });
+  //   } finally {
+  //     setCurrencyActionSubmitting(false);
+  //   }
+  // };
+
+  const handleCurrencyAction = async (action) => {
+  setCurrencyActionSubmitting(true);
+  setProcessError(false);
+  setStatus({ type: 'info', message: `Applying ${action}...` });
+
+  try {
+    const handler = CURRENCY_ACTION_HANDLERS[selectedProcess];
+    const result = await handler(file, action);
+    await handleProcessResult(result);
+  } catch (error) {
+    setProcessError(true);
+    setStatus({ type: 'error', message: 'Processing failed', details: error.message });
+  } finally {
+    setCurrencyActionSubmitting(false);
+  }
+};
   const [downloadingDump, setDownloadingDump] = useState(false);
 
 const handleDownloadDump = async () => {
@@ -304,6 +332,28 @@ const handleDownloadDump = async () => {
     setStatus({ type: 'error', message: 'Deleted-records download failed', details: error.message });
   } finally {
     setDownloadingDump(false);
+  }
+};
+
+const [downloadingNewFy, setDownloadingNewFy] = useState(false);
+
+const handleDownloadNewFy = async () => {
+  setDownloadingNewFy(true);
+  try {
+    const { blob, filename } = await downloadAssetNewFy();
+    const url = window.URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.URL.revokeObjectURL(url);
+    setStatus({ type: 'success', message: 'Download started', details: filename });
+  } catch (error) {
+    setStatus({ type: 'error', message: 'New-FY file download failed', details: error.message });
+  } finally {
+    setDownloadingNewFy(false);
   }
 };
 
@@ -436,6 +486,18 @@ const dumpAvailable =
                 filename={processedFile.filename}
                 onDownload={handleDownloaded}
               />
+            )}
+
+            {processedFile?.newFyRows > 0 && (
+              <button
+                onClick={handleDownloadNewFy}
+                disabled={downloadingNewFy}
+                className="w-full text-sm font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg px-4 py-2 transition-colors disabled:opacity-50"
+              >
+                {downloadingNewFy
+                  ? 'Downloading...'
+                  : `Download new-FY assets file (${processedFile.newFyRows})`}
+              </button>
             )}
 
             {dumpAvailable && (

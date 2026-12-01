@@ -86,6 +86,9 @@ const postForFile = async (endpoint, file, extraFields = {}, fallbackFilename = 
       dumpRows: parseInt(response.headers['x-currency-dump-rows'] || '0', 10),
       retainedRows: parseInt(response.headers['x-currency-retained-rows'] || '0', 10),
     };
+    // Assets only: rows moved to the separate new-FY workbook / dropped.
+    const newFyRows = parseInt(response.headers['x-new-fy-rows'] || '0', 10);
+    const droppedRows = parseInt(response.headers['x-dropped-rows'] || '0', 10);
 
     return {
       reviewRequired: false,
@@ -94,6 +97,8 @@ const postForFile = async (endpoint, file, extraFields = {}, fallbackFilename = 
       validationErrorCount,
       skippedSheetsCount,
       currencyReview,
+      newFyRows,
+      droppedRows,
     };
   } catch (error) {
     // Handle timeout specifically
@@ -156,8 +161,13 @@ export const processCreditFile = (file) => {
 };
 
 // Process the AP registry — POST /process-ap
-export const processApFile = (file) => {
-  return postForFile('/process-ap', file, {}, 'AP_Data_Load_SIT2_filled.xlsx');
+// export const processApFile = (file) => {
+//   return postForFile('/process-ap', file, {}, 'AP_Data_Load_SIT2_filled.xlsx');
+// };
+// Process the AP registry — POST /process-ap
+export const processApFile = (file, currencyAction = null) => {
+  const extraFields = currencyAction ? { currency_action: currencyAction } : {};
+  return postForFile('/process-ap', file, extraFields, 'AP_Data_Load_SIT2_filled.xlsx');
 };
 
 // Process the AR registry — POST /process-ar
@@ -192,6 +202,43 @@ export const validateArMigration = async (eccRegistryFile, s4FilledFile) => {
     throw new Error(detail || 'AR validation failed.');
   }
 };
+
+// Data Validation tab — compares an ECC AP registry against the already-migrated S/4 output file
+export const validateApReconciliation = async (eccRegistryFile, s4FilledFile) => {
+  const formData = new FormData();
+  formData.append('registry_file', eccRegistryFile);
+  formData.append('filled_file', s4FilledFile);
+
+  try {
+    const response = await fileUploadClient.post('/validate-ap-reconciliation', formData, {
+      headers: { 'Content-Type': 'multipart/form-data' },
+    });
+    return response.data;
+  } catch (error) {
+    const detail = error.response?.data?.detail;
+    console.error('/validate-ap-reconciliation failed:', detail || error);
+    throw new Error(detail || 'AP validation failed.');
+  }
+};
+
+// Data Validation tab — compares an ECC Credit registry against the already-migrated S/4 output file
+export const validateCreditReconciliation = async (eccRegistryFile, s4FilledFile) => {
+  const formData = new FormData();
+  formData.append('registry_file', eccRegistryFile);
+  formData.append('filled_file', s4FilledFile);
+
+  try {
+    const response = await fileUploadClient.post('/validate-credit-reconciliation', formData, {
+      headers: { 'Content-Type': 'multipart/form-data' },
+    });
+    return response.data;
+  } catch (error) {
+    const detail = error.response?.data?.detail;
+    console.error('/validate-credit-reconciliation failed:', detail || error);
+    throw new Error(detail || 'Credit validation failed.');
+  }
+};
+
 export async function downloadArCurrencyDump() {
   const response = await fetch(`${API_BASE_URL}/download-ar-currency-dump`, {
     method: 'GET',
@@ -206,6 +253,24 @@ export async function downloadArCurrencyDump() {
   const disposition = response.headers.get('Content-Disposition') || '';
   const match = disposition.match(/filename="?([^"]+)"?/);
   const filename = match ? match[1] : 'AR_Currency_Mismatch_Deleted.xlsx';
+
+  return { blob, filename };
+}
+
+export async function downloadAssetNewFy() {
+  const response = await fetch(`${API_BASE_URL}/download-asset-new-fy`, {
+    method: 'GET',
+  });
+
+  if (!response.ok) {
+    const errorBody = await response.json().catch(() => ({}));
+    throw new Error(errorBody.detail || 'Failed to download new-FY asset file');
+  }
+
+  const blob = await response.blob();
+  const disposition = response.headers.get('Content-Disposition') || '';
+  const match = disposition.match(/filename="?([^"]+)"?/);
+  const filename = match ? match[1] : 'Assets_New_FY_Load_filled.xlsx';
 
   return { blob, filename };
 }
